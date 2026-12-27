@@ -49,7 +49,10 @@ namespace xtcp {
             UInt64 cycle_mstamp_us = 0;
             UInt64 last_ack_us = 0;
             UInt64 drain_enter_stamp_us = 0;
-            UInt32 idle_restart = 0;
+            UInt32 idle_anchor_rtt = 0;
+            UInt32 idle_anchor_pending = 0;
+            UInt32 bw_clock = 0;
+            UInt32 bw_clock_rtt = 0;
             UInt32 rand_state = 0;
             // Recovery interaction (mirror of sk->ca_state / prior_cwnd).
             UInt32 ca_state = 0;

@@ -160,7 +160,10 @@ struct kcc_core {
 	s64  prev_delivered;
 	s64  next_rtt_delivered;
 	u64  drain_enter_stamp_us;
-	u32  idle_restart;
+	u32  idle_anchor_rtt;
+	u32  idle_anchor_pending;
+	u32  bw_clock;
+	u32  bw_clock_rtt;
 	u32  rand_state;
 
 	/* Inputs */
@@ -219,7 +222,10 @@ struct kcc_snapshot {
 	u32 full_bw_reached;
 	u32 full_bw_cnt;
 	u32 has_seen_rtt;
-	u32 idle_restart;
+	u32 idle_anchor_rtt;
+	u32 idle_anchor_pending;
+	u32 bw_clock;
+	u32 bw_clock_rtt;
 	u64 next_rtt_delivered;
 	u64 total_delivered;
 	u64 cycle_mstamp_us;
@@ -380,10 +386,20 @@ static void kcc_bw_update(struct kcc_core *k, s64 bw, u32 rtt_cnt) {
 	if (k->bw_sample_count < KCC_BW_RT_CYCLE_LEN) k->bw_sample_count++;
 }
 
+static void kcc_bw_reset(struct kcc_core *k, s64 bw, u32 bw_t) {
+	k->bw_sample_count = 0;
+	k->bw_sample_cur = 0;
+	if (bw > 0) {
+		k->bw_sample_count = 1;
+		k->bw_samples[0].val = bw;
+		k->bw_samples[0].rtt_cnt = bw_t;
+	}
+}
+
 static s64 kcc_bw_max(const struct kcc_core *k) {
 	if (0 == k->bw_sample_count) return 0;
 	s64 result = 0;
-	u32 cur_rtt = k->rtt_cnt;
+	u32 cur_rtt = k->bw_clock;
 	for (u32 i = 0; i < k->bw_sample_count; i++) {
 		if (cur_rtt - k->bw_samples[i].rtt_cnt >= KCC_BW_RT_CYCLE_LEN) continue;
 		if (k->bw_samples[i].val > result) result = k->bw_samples[i].val;
@@ -837,8 +853,24 @@ static void kcc_update_model(struct kcc_core *k, const struct kcc_ack_input *in)
 		/* Kernel clamps to U32_MAX (a plain cast would wrap). */
 		if ((u64)bw > (u64)KCC_BW_SEG_MAX) bw = (s64)KCC_BW_SEG_MAX;
 	}
-	if (!in->is_app_limited || (u64)bw >= (u64)kcc_bw_max(k)) {
-		kcc_bw_update(k, bw, k->rtt_cnt);
+	{
+		const u64 prev_max = (u64)kcc_bw_max(k);
+		const int bw_sample_accepted = !in->is_app_limited ||
+			(u64)bw >= prev_max;
+		if (bw_sample_accepted) {
+			u32 bw_t = k->rtt_cnt;
+			if (k->bw_clock_rtt != k->rtt_cnt) {
+				k->bw_clock_rtt = k->rtt_cnt;
+				k->bw_clock++;
+			}
+			bw_t = k->bw_clock;
+			if (k->idle_anchor_pending && !in->is_app_limited) {
+				k->idle_anchor_pending = 0;
+				k->idle_anchor_rtt = k->rtt_cnt;
+				if (prev_max) kcc_bw_reset(k, (s64)prev_max, bw_t);
+			}
+			kcc_bw_update(k, bw, bw_t);
+		}
 	}
 	k->max_bw = kcc_bw_max(k);
 	kcc_update_ack_aggregation(k, (u64)(delivered > 0 ? delivered : 0), (u64)now_us,
@@ -887,9 +919,6 @@ static void kcc_update_model(struct kcc_core *k, const struct kcc_ack_input *in)
 		if (!in->is_ack_delayed && (u32)rtt_us < k->round_rtt_min) {
 			k->round_rtt_min = (u32)rtt_us;
 		}
-	}
-	if (delivered > 0) {
-		k->idle_restart = 0;
 	}
 
 	/* Mode/gain assignment */
@@ -1031,7 +1060,10 @@ void kcc_core_init(struct kcc_core *k) {
 	k->cwnd_segs = 10;
 	k->round_rtt_min = MIN_RTT_UNINIT;
 	k->prev_round_rtt_min = MIN_RTT_UNINIT;
-	k->idle_restart = 0;
+	k->idle_anchor_rtt = k->rtt_cnt - KCC_BW_RT_CYCLE_LEN;
+	k->idle_anchor_pending = 0;
+	k->bw_clock = 0;
+	k->bw_clock_rtt = k->rtt_cnt;
 	k->drain_enter_stamp_us = 0;
 	k->next_rtt_delivered = 0;
 	k->snd_ssthresh = 0x7FFFFFFFu;
@@ -1138,7 +1170,10 @@ void kcc_core_on_ack_pkts(struct kcc_core *k, s64 now_us, s64 delivered_pkts,
 /* Kernel kcc_cwnd_event (portable subset: CA_EVENT_TX_START only). */
 void kcc_core_cwnd_event(struct kcc_core *k, int event, int app_limited) {
 	if (!k || event != 5 || !app_limited) return;
-	k->idle_restart = 1;
+	if (!k->idle_anchor_pending &&
+	    (u32)(k->rtt_cnt - k->idle_anchor_rtt) >= KCC_BW_RT_CYCLE_LEN) {
+		k->idle_anchor_pending = 1;
+	}
 	if (k->mode == KCC_MODE_PROBE_BW) {
 		k->cycle_mstamp_us = k->last_ack_us;
 		kcc_set_pacing_rate(k, k->max_bw > 0 ? (u64)k->max_bw : (u64)BW_UNIT,
@@ -1174,7 +1209,10 @@ void kcc_core_get_snapshot(const struct kcc_core *k, struct kcc_snapshot *out) {
 	out->full_bw_reached = k->full_bw_reached;
 	out->full_bw_cnt = k->full_bw_cnt;
 	out->has_seen_rtt = k->has_seen_rtt;
-	out->idle_restart = k->idle_restart;
+	out->idle_anchor_rtt = k->idle_anchor_rtt;
+	out->idle_anchor_pending = k->idle_anchor_pending;
+	out->bw_clock = k->bw_clock;
+	out->bw_clock_rtt = k->bw_clock_rtt;
 	out->next_rtt_delivered = (u64)k->next_rtt_delivered;
 	out->total_delivered = (u64)k->total_delivered;
 	out->cycle_mstamp_us = k->cycle_mstamp_us;

@@ -229,7 +229,10 @@ namespace {
         CHECK(p.full_bw_reached == r.full_bw_reached);
         CHECK(p.full_bw_cnt == r.full_bw_cnt);
         CHECK(p.has_seen_rtt == r.has_seen_rtt);
-        CHECK(p.idle_restart == r.idle_restart);
+        CHECK(p.idle_anchor_rtt == r.idle_anchor_rtt);
+        CHECK(p.idle_anchor_pending == r.idle_anchor_pending);
+        CHECK(p.bw_clock == r.bw_clock);
+        CHECK(p.bw_clock_rtt == r.bw_clock_rtt);
         CHECK(p.next_rtt_delivered == r.next_rtt_delivered);
         CHECK(p.total_delivered == r.total_delivered);
         CHECK(p.cycle_mstamp_us == r.cycle_mstamp_us);
@@ -1099,20 +1102,61 @@ namespace {
         d.sk.app_limited = 1;
         d.ops->cwnd_event(&d.sk, xtcp::cc::kCaEventTxStart);
         KccSnapshot s = d.Snap();
-        CHECK(1 == s.idle_restart);
+        // TX_START arms a one-shot re-anchor; the window is not reset yet.
+        CHECK(1 == s.idle_anchor_pending);
         CHECK(s.cycle_mstamp_us == s.last_ack_us);
         CHECK(ExpectedPacing(s.max_bw * kMss) == d.sk.pacing_rate);
         (void)rate_before;
 
         // No app-limited marker: the event has no effect.
-        d.Round(20000, kDelivered);       // delivered>0 clears idle_restart
-        CHECK(0 == d.Snap().idle_restart);
+        d.Round(20000, kDelivered);
         const UInt64 stamp = d.Snap().cycle_mstamp_us;
         d.sk.app_limited = 0;
         d.ops->cwnd_event(&d.sk, xtcp::cc::kCaEventTxStart);
-        s = d.Snap();
-        CHECK(0 == s.idle_restart);
-        CHECK(stamp == s.cycle_mstamp_us);
+        const KccSnapshot s2 = d.Snap();
+        CHECK(stamp == s2.cycle_mstamp_us);
+        // The TX_START above armed the pending re-anchor; the first
+        // non-app-limited sample consumed it.
+        CHECK(0 == s2.idle_anchor_pending);
+    }
+
+    void TestKccIdleReanchorAndBwClock() {
+        xtcp::cc::KccTestSetRandomSeed(2);
+        Driver d(0, 0, 2);
+        for (UInt32 i = 0; i < 12; ++i) {
+            d.Round(20000, kDelivered);
+        }
+        const UInt64 peak = d.Snap().max_bw;
+        CHECK(0 < peak);
+
+        // Long app-limited low-rate period: 60 rounds advance rtt_cnt but
+        // do not feed the bandwidth window, so max_bw must not collapse.
+        for (UInt32 i = 0; i < 60; ++i) {
+            d.Round(20000, kMss, 0, false, true);
+        }
+        CHECK(peak == d.Snap().max_bw);
+
+        // Arm the one-shot idle re-anchor and feed the first non-app-limited
+        // sample after idle: pre-idle peak survives and pending clears.
+        d.sk.app_limited = 1;
+        d.ops->cwnd_event(&d.sk, xtcp::cc::kCaEventTxStart);
+        kcc_core_cwnd_event(&d.ref, 5, 1);
+        CHECK(1 == d.Snap().idle_anchor_pending);
+        d.Round(20000, kMss);
+        KccSnapshot after = d.Snap();
+        CHECK(0 == after.idle_anchor_pending);
+        CHECK(peak == after.max_bw);
+        // Differential: C++ port and reference core stay in lockstep.
+        CheckFullSnapshot(d);
+
+        // A genuinely lower capacity still converges within one bandwidth
+        // window of accepted samples.
+        for (UInt32 i = 0; i < 12; ++i) {
+            d.Round(20000, kMss);
+        }
+        const KccSnapshot low = d.Snap();
+        CHECK(low.max_bw < peak);
+        CheckFullSnapshot(d);
     }
 
     void TestKccCwndStartup() {
@@ -4897,6 +4941,7 @@ int main() {
     TestKccRandRejectionBoundary();
     TestKccSeedUnpredictable();
     TestKccIdleRestart();
+    TestKccIdleReanchorAndBwClock();
     TestKccCwndStartup();
     TestKccCwndLossAndCap();
     TestKccSsthreshPassthroughAndUndo();

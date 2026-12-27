@@ -248,7 +248,24 @@ namespace {
         UInt64  prev_delivered = 0;
         UInt64  next_rtt_delivered = 0;
         UInt64  drain_enter_stamp_us = 0;
-        UInt32  idle_restart = 0;
+        /**
+         * @brief One-shot idle bandwidth-window re-anchor state.
+         *        CA_EVENT_TX_START only arms idle_anchor_pending; the first
+         *        non-app-limited sample after resume resets the window once.
+         *        idle_anchor_rtt rate-limits re-arming to one per bandwidth
+         *        window so repeated app-limited bursts cannot pin a stale peak.
+         */
+        UInt32  idle_anchor_rtt = 0;
+        UInt32  idle_anchor_pending = 0;
+        /**
+         * @brief Bandwidth-window clock (kernel v2.3): advances once per
+         *        round that actually feeds the minmax window. App-limited
+         *        rounds skip the update and must not age/poison timestamps,
+         *        otherwise a low-rate period lets one non-app-limited sample
+         *        collapse max_bw (production dmit carrier collapse).
+         */
+        UInt32  bw_clock = 0;
+        UInt32  bw_clock_rtt = 0;
         UInt32  rand_state = 0;     /**< SplitMix32 state (per connection) */
         /**
          * @brief Kernel kcc->prev_ca_state: the CA state seen by the previous
@@ -276,7 +293,7 @@ namespace {
             }
             UInt64 result = 0;
             for (UInt32 i = 0; i < bw_sample_count; ++i) {
-                if (rtt_cnt - bw_samples[i].rtt_cnt >= kBwRtCycleLen) {
+                if (bw_clock - bw_samples[i].rtt_cnt >= kBwRtCycleLen) {
                     continue;
                 }
                 if (bw_samples[i].val > result) {
@@ -318,6 +335,15 @@ namespace {
             bw_sample_cur = next;
             if (bw_sample_count < kBwRtCycleLen) {
                 ++bw_sample_count;
+            }
+        }
+        void BwReset(UInt64 bw, UInt32 bw_t) noexcept {
+            bw_sample_count = 0;
+            bw_sample_cur = 0;
+            if (0 < bw) {
+                bw_sample_count = 1;
+                bw_samples[0].val = bw;
+                bw_samples[0].rtt_cnt = bw_t;
             }
         }
         UInt32 CycleGain() const noexcept {
@@ -993,7 +1019,10 @@ namespace {
         k->pacing_gain = kHighGain;
         k->cwnd_gain = kHighGain;
         k->p_est = kPEstInit;
-        k->idle_restart = 0;
+        k->idle_anchor_rtt = k->rtt_cnt - kBwRtCycleLen;
+        k->idle_anchor_pending = 0;
+        k->bw_clock = 0;
+        k->bw_clock_rtt = k->rtt_cnt;
         k->drain_enter_stamp_us = 0;
         k->next_rtt_delivered = 0;
         k->rand_state = RandomSeedForConnection();
@@ -1051,10 +1080,30 @@ namespace {
                 bw = static_cast<UInt64>(kBwSegMax);
             }
         }
-        // Kernel: app-limited samples may only extend the max when they
-        // still reach the running max (tcp_kcc.c:4355).
-        if (0 == rs->is_app_limited || bw >= k->BwMax()) {
-            k->BwUpdate(bw, k->rtt_cnt);
+        // Kernel kcc_update_bw (v2.3): the bandwidth-window clock advances
+        // only once per round that actually feeds the minmax window;
+        // app-limited rounds skip the update and must not age its timestamps.
+        {
+            const UInt64 prev_max = k->BwMax();
+            const bool bw_sample_accepted = 0 == rs->is_app_limited || bw >= prev_max;
+            if (bw_sample_accepted) {
+                if (k->bw_clock_rtt != k->rtt_cnt) {
+                    k->bw_clock_rtt = k->rtt_cnt;
+                    ++k->bw_clock;
+                }
+                const UInt32 bw_t = k->bw_clock;
+                // First non-app-limited sample after idle: re-anchor the
+                // stale minmax window to the pre-idle max once, then let
+                // normal window aging handle genuinely lower capacity.
+                if (0 != k->idle_anchor_pending && 0 == rs->is_app_limited) {
+                    k->idle_anchor_pending = 0;
+                    k->idle_anchor_rtt = k->rtt_cnt;
+                    if (0 != prev_max) {
+                        k->BwReset(prev_max, bw_t);
+                    }
+                }
+                k->BwUpdate(bw, bw_t);
+            }
         }
         k->max_bw = k->BwMax();
         UpdateAckAggregation(k, acked, now_us, round_start, sk->snd_cwnd);
@@ -1126,10 +1175,6 @@ namespace {
             if (!rs->is_ack_delayed && rtt_us < k->round_rtt_min) {
                 k->round_rtt_min = rtt_us;
             }
-        }
-        // Kernel clears idle_restart once the connection delivers again.
-        if (0 < delivered) {
-            k->idle_restart = 0;
         }
 
         // ---- 6. Gains ----
@@ -1212,6 +1257,11 @@ namespace {
                 // budget for the DRAIN gate), which pins cwnd at a handful
                 // of packets on a tiny-min_rtt path whose ACKs are batched.
                 UInt64 target = BdpPackets(k->max_bw, k->min_rtt_us, k->cwnd_gain);
+                // Intentional divergence from the kernel KCC ACK-aggregation
+                // gate (kcc_fast_only_thresh_us, default 7.5ms): xtcp
+                // receivers coalesce ACKs per strand drain even on low-RTT
+                // paths, so the compensation is applied unconditionally here.
+                // Do not add an RTT threshold to this port.
                 target += AckAggregationCwnd(k);
                 target = QuantizationBudget(
                     target, TsoSegsGoal(k, sk->mss, sk->pacing_rate));
@@ -1249,7 +1299,18 @@ namespace {
         if (NULLPTR == k || 0 == sk->app_limited) {
             return;
         }
-        k->idle_restart = 1;
+        // Arm a one-shot re-anchor for the first non-app-limited sample
+        // after idle. Do not reset the minmax window here: app-limited
+        // request bursts fire TX_START repeatedly and re-stamping on every
+        // burst would pin a stale peak forever. At most one arm per
+        // bandwidth window preserves the pre-idle peak across a real idle
+        // while still allowing genuinely lower capacity to age it out.
+        // No LT-BW sampler is ported here, so KCC's idle
+        // kcc_reset_lt_bw_sampling() has no counterpart in this port.
+        if (0 == k->idle_anchor_pending &&
+            static_cast<UInt32>(k->rtt_cnt - k->idle_anchor_rtt) >= kBwRtCycleLen) {
+            k->idle_anchor_pending = 1;
+        }
         if (kModeProbeBw == k->mode) {
             // Restart the phase clock from the last delivery time (kernel
             // tp->delivered_mstamp) and re-anchor pacing at 1.0x.
@@ -1387,7 +1448,10 @@ namespace xtcp {
             snapshot.cycle_mstamp_us = k->cycle_mstamp_us;
             snapshot.last_ack_us = k->last_ack_us;
             snapshot.drain_enter_stamp_us = k->drain_enter_stamp_us;
-            snapshot.idle_restart = k->idle_restart;
+            snapshot.idle_anchor_rtt = k->idle_anchor_rtt;
+            snapshot.idle_anchor_pending = k->idle_anchor_pending;
+            snapshot.bw_clock = k->bw_clock;
+            snapshot.bw_clock_rtt = k->bw_clock_rtt;
             snapshot.rand_state = k->rand_state;
             snapshot.ca_state = sk->ca_state;
             snapshot.prev_ca_state = k->prev_ca_state;

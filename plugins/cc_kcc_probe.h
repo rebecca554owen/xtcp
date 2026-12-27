@@ -53,6 +53,14 @@ namespace xtcp {
             UInt32 idle_anchor_pending = 0;
             UInt32 bw_clock = 0;
             UInt32 bw_clock_rtt = 0;
+            UInt32 lt_bw = 0;
+            UInt32 lt_is_sampling = 0;
+            UInt32 lt_rtt_cnt = 0;
+            UInt32 lt_use_bw = 0;
+            UInt32 lt_last_delivered = 0;
+            UInt32 lt_last_stamp = 0;
+            UInt32 lt_last_lost = 0;
+            UInt64 total_lost = 0;
             UInt32 rand_state = 0;
             // Recovery interaction (mirror of sk->ca_state / prior_cwnd).
             UInt32 ca_state = 0;

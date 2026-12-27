@@ -43,6 +43,21 @@ namespace {
     constexpr UInt32 kQdelayEwmaNum = 7;
     constexpr UInt32 kQdelayEwmaDen = 8;
     constexpr UInt32 kMinSamples = 5;
+    constexpr UInt32 kLtRttCntMax = 255;
+    constexpr UInt32 kLtIntvlMinRtts = 4;
+    constexpr UInt32 kLtLossThresh = 50;          /* 50/256 ~ 20% loss/delivered */
+    constexpr UInt32 kLtBwRatioNum = 1;
+    constexpr UInt32 kLtBwRatioDen = 8;
+    constexpr UInt32 kLtBwRatio = (256u * kLtBwRatioNum) / kLtBwRatioDen;
+    constexpr UInt32 kLtBwDiff = 500;             /* bytes/sec */
+    constexpr UInt32 kLtBwMaxRtts = 48;
+    constexpr UInt32 kLtBwEmaNum = 1;
+    constexpr UInt32 kLtBwEmaDen = 2;
+    constexpr UInt32 kLtBwIthresh = 5000;         /* us above min_rtt */
+    constexpr UInt32 kLtIntvlMaxMult = 4;
+    constexpr UInt32 kQdelayCongBp = 2500;
+    constexpr UInt32 kQdelayBpBase = 10000;
+    constexpr UInt32 kQdelayFloorUs = 500;
     constexpr UInt32 kStalenessRnds = 128;
     constexpr UInt32 kRttMinFloorUs = 1;
     constexpr UInt32 kRttSampleMaxUs = 500000;
@@ -266,6 +281,21 @@ namespace {
          */
         UInt32  bw_clock = 0;
         UInt32  bw_clock_rtt = 0;
+        /**
+         * @brief LT-BW (long-term bandwidth) sampling state, kernel v2.0+.
+         *        Activated on loss events when not in lt_use_bw mode.
+         *        Tracks a stable lower-bound bandwidth estimate over an
+         *        interval; when consistent over consecutive intervals,
+         *        lt_use_bw=1 makes lt_bw the pacing/cwnd bandwidth ceiling.
+         */
+        UInt32  lt_bw = 0;
+        UInt32  lt_is_sampling = 0;
+        UInt32  lt_rtt_cnt = 0;
+        UInt32  lt_use_bw = 0;
+        UInt32  lt_last_delivered = 0;
+        UInt32  lt_last_stamp = 0;   /**< ms timestamp at interval start */
+        UInt32  lt_last_lost = 0;
+        UInt64  total_lost = 0;      /**< cumulative lost packets (tp->lost) */
         UInt32  rand_state = 0;     /**< SplitMix32 state (per connection) */
         /**
          * @brief Kernel kcc->prev_ca_state: the CA state seen by the previous
@@ -346,6 +376,9 @@ namespace {
                 bw_samples[0].rtt_cnt = bw_t;
             }
         }
+        UInt64 KccBw() const noexcept {
+            return lt_use_bw ? static_cast<UInt64>(lt_bw) : max_bw;
+        }
         UInt32 CycleGain() const noexcept {
             switch (cycle_idx % kCycleLen) {
             case 0: return 256 * 5 / 4;
@@ -379,6 +412,27 @@ namespace {
         const UInt64 q = rate >> 24;
         const UInt64 r = rate & ((UInt64(1) << 24) - 1);
         return q * 990000ull + ((r * 990000ull) >> 24);
+    }
+
+    /* Kernel kcc_rate_bytes_per_sec: BW_UNIT -> bytes/sec with gain and
+     * the 1% conservative haircut (subtraction form, no u64 overflow). */
+    UInt64 KccRateBytesPerSec(UInt64 rate, UInt32 mss, UInt32 gain) noexcept {
+        rate *= mss;
+        rate = MulShr8(rate, gain);
+        rate -= rate / 100;
+        const UInt64 usec = 1000000ull;
+        const UInt64 hi = rate >> 24;
+        const UInt64 lo = rate & ((UInt64(1) << 24) - 1);
+        if (hi > (~UInt64(0)) / usec) {
+            return ~UInt64(0);
+        }
+        return hi * usec + ((lo * usec) >> 24);
+    }
+
+    /* Kernel kcc_cong_thresh: max(min_rtt * 2500bp, 500us). */
+    UInt32 KccCongThresh(const KccState* k) noexcept {
+        const UInt64 scaled = (static_cast<UInt64>(k->min_rtt_us) * kQdelayCongBp) / kQdelayBpBase;
+        return static_cast<UInt32>((scaled > kQdelayFloorUs) ? scaled : kQdelayFloorUs);
     }
 
     /**
@@ -538,6 +592,135 @@ namespace {
         k->cycle_idx = (kCycleLen - 1) - r;
         k->cycle_idx = (k->cycle_idx + 1) % kCycleLen;
         k->cycle_mstamp_us = now_us;
+    }
+
+    /* Kernel kcc_reset_lt_bw_sampling_interval. */
+    void KccLtBwResetInterval(KccState* k, UInt64 now_us) noexcept {
+        k->lt_last_stamp = static_cast<UInt32>(now_us / 1000ull);
+        k->lt_last_delivered = static_cast<UInt32>(k->total_delivered);
+        k->lt_last_lost = static_cast<UInt32>(k->total_lost);
+        k->lt_rtt_cnt = 0;
+    }
+
+    /* Kernel kcc_reset_lt_bw_sampling: fully disable sampling and clear
+     * the LT estimate and use flag. */
+    void KccResetLtBwSampling(KccState* k, UInt64 now_us) noexcept {
+        k->lt_bw = 0;
+        k->lt_use_bw = 0;
+        k->lt_is_sampling = 0;
+        KccLtBwResetInterval(k, now_us);
+    }
+
+    /* Kernel kcc_lt_bw_interval_done: EMA the interval bandwidth and flip
+     * to lt_use_bw once two intervals are consistent. */
+    void KccLtBwIntervalDone(KccState* k, const XtcpConnCc* sk,
+                             UInt64 bw, UInt64 now_us) noexcept {
+        if (0 != k->lt_bw) {
+            const UInt64 diff = (bw > k->lt_bw) ? (bw - k->lt_bw) : (k->lt_bw - bw);
+            const UInt32 mss = (0 < sk->mss) ? sk->mss : 1460u;
+            if ((diff * 256ull <= static_cast<UInt64>(kLtBwRatio) * k->lt_bw) ||
+                KccRateBytesPerSec(diff, mss, 256) <= kLtBwDiff) {
+                /* Reject the estimate if the path shows a standing queue. */
+                if (k->qdelay_avg > KccCongThresh(k)) {
+                    KccResetLtBwSampling(k, now_us);
+                    return;
+                }
+                if (sk->srtt_us > k->min_rtt_us + kLtBwIthresh) {
+                    KccResetLtBwSampling(k, now_us);
+                    return;
+                }
+                const UInt64 en = kLtBwEmaNum;
+                const UInt64 ed = kLtBwEmaDen;
+                const UInt64 ema = (bw * en + static_cast<UInt64>(k->lt_bw) * (ed - en)) / ed;
+                k->lt_bw = static_cast<UInt32>(
+                    (ema > 0xFFFFFFFFull) ? 0xFFFFFFFFu : ema);
+                if (k->lt_bw < 1u) {
+                    k->lt_bw = 1u;
+                }
+                k->lt_use_bw = 1;
+                k->pacing_gain = 256;
+                k->lt_rtt_cnt = 0;
+                return;
+            }
+        }
+        k->lt_bw = static_cast<UInt32>((bw > 0xFFFFFFFFull) ? 0xFFFFFFFFu : bw);
+        KccLtBwResetInterval(k, now_us);
+    }
+
+    /* Kernel kcc_lt_bw_sampling: idle -> sampling (on loss) -> interval_done.
+     * Uses cumulative delivered/lost packet counters and ms timestamps. */
+    void KccLtBwSampling(KccState* k, const XtcpConnCc* sk, UInt32 losses,
+                         bool round_start, bool is_app_limited,
+                         UInt64 now_us) noexcept {
+        if (0 != k->lt_use_bw) {
+            if (kModeProbeBw == k->mode && round_start) {
+                UInt32 cnt = k->lt_rtt_cnt + 1;
+                if (cnt >= kLtRttCntMax) {
+                    cnt = kLtRttCntMax;
+                }
+                k->lt_rtt_cnt = cnt;
+                if (cnt >= kLtBwMaxRtts) {
+                    KccResetLtBwSampling(k, now_us);
+                    ResetProbeBwMode(k, now_us);
+                }
+            }
+            return;
+        }
+
+        /* Bypass during the first KCC_MIN_SAMPLES estimator updates. */
+        if (k->sample_cnt < kMinSamples) {
+            return;
+        }
+
+        if (0 == k->lt_is_sampling) {
+            if (0 == losses) {
+                return;
+            }
+            KccLtBwResetInterval(k, now_us);
+            k->lt_is_sampling = 1;
+        }
+
+        if (is_app_limited) {
+            KccResetLtBwSampling(k, now_us);
+            return;
+        }
+
+        if (round_start) {
+            UInt32 cnt = k->lt_rtt_cnt + 1;
+            if (cnt >= kLtRttCntMax) {
+                cnt = kLtRttCntMax;
+            }
+            k->lt_rtt_cnt = cnt;
+        }
+
+        if (k->lt_rtt_cnt < kLtIntvlMinRtts) {
+            return;
+        }
+        if (k->lt_rtt_cnt > kLtIntvlMaxMult * kLtIntvlMinRtts) {
+            KccResetLtBwSampling(k, now_us);
+            return;
+        }
+
+        /* End the interval only on an ACK that carries a loss. */
+        if (0 == losses) {
+            return;
+        }
+
+        const UInt32 lost = static_cast<UInt32>(k->total_lost) - k->lt_last_lost;
+        const UInt32 delivered = static_cast<UInt32>(k->total_delivered) - k->lt_last_delivered;
+        if (0 == delivered ||
+            (static_cast<UInt64>(lost) << 8) < static_cast<UInt64>(kLtLossThresh) * delivered) {
+            return;
+        }
+
+        /* u32 modular ms subtraction, as upstream BBR. */
+        const UInt32 t_ms = static_cast<UInt32>(now_us / 1000ull) - k->lt_last_stamp;
+        if (static_cast<Int32>(t_ms) < 1) {
+            return;
+        }
+        const UInt64 t_us = static_cast<UInt64>(t_ms) * 1000ull;
+        const UInt64 bw = (static_cast<UInt64>(delivered) << 24) / t_us;
+        KccLtBwIntervalDone(k, sk, bw, now_us);
     }
 
     /* Shared pacing conversion (kernel kcc_set_pacing_rate). bw is the
@@ -869,7 +1052,7 @@ namespace {
                                    ? (now_us - k->cycle_mstamp_us)
                                    : 0;
         const bool full_len = elapsed > k->min_rtt_us;
-        const UInt32 gain = k->CycleGain();
+        const UInt32 gain = (0 != k->lt_use_bw) ? 256u : k->CycleGain();
         if (256 == gain) {
             return full_len;
         }
@@ -879,7 +1062,7 @@ namespace {
         // Kernel kcc_is_next_cycle_phase -> kcc_packets_in_net_at_edt with
         // rs->prior_in_flight and the current pacing queue depth.
         const UInt64 inflight = PacketsInNetAtEdt(
-            rs->prior_in_flight_bytes, gain, sk->mss, k->max_bw,
+            rs->prior_in_flight_bytes, gain, sk->mss, k->KccBw(),
             rs->pacing_edt_us, TsoSegsGoal(k, sk->mss, sk->pacing_rate));
         if (gain > 256) {
             const UInt64 target = BdpBytes(k->max_bw, k->min_rtt_us, gain, sk->mss);
@@ -925,8 +1108,8 @@ namespace {
         const UInt64 epoch_us = (now_us > k->ack_epoch_mstamp_us)
             ? (now_us - k->ack_epoch_mstamp_us) : 0;
         UInt64 expected_acked = 0;
-        if (0 != k->max_bw && 0 != epoch_us) {
-            const UInt64 bw = k->max_bw;
+        const UInt64 bw = k->KccBw();
+        if (0 != bw && 0 != epoch_us) {
             expected_acked = (epoch_us > (~UInt64(0)) / bw)
                 ? (~UInt64(0) >> 24) : ((bw * epoch_us) >> 24);
         }
@@ -955,7 +1138,7 @@ namespace {
         if (0 == k->full_bw_reached) {
             return 0;
         }
-        const UInt64 max_aggr = (k->max_bw * kExtraAckedMaxUs) >> 24;
+        const UInt64 max_aggr = (k->KccBw() * kExtraAckedMaxUs) >> 24;
         const UInt64 extra = (k->extra_acked[0] > k->extra_acked[1])
             ? k->extra_acked[0] : k->extra_acked[1];
         UInt64 aggr = (kExtraAckedGain * extra) >> 8;
@@ -1023,6 +1206,14 @@ namespace {
         k->idle_anchor_pending = 0;
         k->bw_clock = 0;
         k->bw_clock_rtt = k->rtt_cnt;
+        k->lt_bw = 0;
+        k->lt_is_sampling = 0;
+        k->lt_rtt_cnt = 0;
+        k->lt_use_bw = 0;
+        k->lt_last_delivered = 0;
+        k->lt_last_stamp = 0;
+        k->lt_last_lost = 0;
+        k->total_lost = 0;
         k->drain_enter_stamp_us = 0;
         k->next_rtt_delivered = 0;
         k->rand_state = RandomSeedForConnection();
@@ -1057,6 +1248,7 @@ namespace {
 
         k->prev_delivered = k->total_delivered;
         k->total_delivered += acked;
+        k->total_lost += static_cast<UInt64>(rs->lost_pkts);
         k->prev_ack_us = k->last_ack_us;
         k->last_ack_us = now_us;
 
@@ -1080,6 +1272,10 @@ namespace {
                 bw = static_cast<UInt64>(kBwSegMax);
             }
         }
+        // Kernel kcc_update_bw: LT-BW policer sampling runs before the
+        // minmax bandwidth update, using cumulative delivered/lost counters.
+        KccLtBwSampling(k, sk, rs->lost_pkts, round_start,
+                        0 != rs->is_app_limited, now_us);
         // Kernel kcc_update_bw (v2.3): the bandwidth-window clock advances
         // only once per round that actually feeds the minmax window;
         // app-limited rounds skip the update and must not age its timestamps.
@@ -1153,7 +1349,7 @@ namespace {
             // through kcc_packets_in_net_at_edt.
             const UInt64 inflight =
                 PacketsInNetAtEdt(sk->inflight, k->pacing_gain, sk->mss,
-                                   k->max_bw, rs->pacing_edt_us, tso_goal);
+                                   k->KccBw(), rs->pacing_edt_us, tso_goal);
             // The comparison target is kcc_inflight (BDP + quantization
             // budget), not the bare BDP (audit B6-D2).
             const UInt64 bdp = BdpInflightPkts(k->max_bw, k->min_rtt_us, 256, tso_goal) *
@@ -1188,13 +1384,14 @@ namespace {
             k->cwnd_gain = kHighGain;
             break;
         case kModeProbeBw:
-            k->pacing_gain = k->CycleGain();
+            k->pacing_gain = (0 != k->lt_use_bw) ? 256u : k->CycleGain();
             k->cwnd_gain = kCwndGain;
             break;
         }
 
         // ---- Outputs ----
-        const UInt64 pacing_bw = (0 != k->max_bw) ? k->max_bw
+        const UInt64 active_bw = k->KccBw();
+        const UInt64 pacing_bw = (0 != active_bw) ? active_bw
             : ((0 != bw) ? bw : static_cast<UInt64>(kBwUnit));
         KccSetPacingRate(k, sk, pacing_bw, k->pacing_gain);
 
@@ -1256,7 +1453,7 @@ namespace {
                 // only the bare BDP here (it already uses the quantization
                 // budget for the DRAIN gate), which pins cwnd at a handful
                 // of packets on a tiny-min_rtt path whose ACKs are batched.
-                UInt64 target = BdpPackets(k->max_bw, k->min_rtt_us, k->cwnd_gain);
+                UInt64 target = BdpPackets(k->KccBw(), k->min_rtt_us, k->cwnd_gain);
                 // Intentional divergence from the kernel KCC ACK-aggregation
                 // gate (kcc_fast_only_thresh_us, default 7.5ms): xtcp
                 // receivers coalesce ACKs per strand drain even on low-RTT
@@ -1305,18 +1502,22 @@ namespace {
         // burst would pin a stale peak forever. At most one arm per
         // bandwidth window preserves the pre-idle peak across a real idle
         // while still allowing genuinely lower capacity to age it out.
-        // No LT-BW sampler is ported here, so KCC's idle
-        // kcc_reset_lt_bw_sampling() has no counterpart in this port.
-        if (0 == k->idle_anchor_pending &&
+        if (0 == k->lt_use_bw && 0 == k->idle_anchor_pending &&
             static_cast<UInt32>(k->rtt_cnt - k->idle_anchor_rtt) >= kBwRtCycleLen) {
             k->idle_anchor_pending = 1;
+        }
+        // An idle gap must not be folded into an LT-BW sampling interval.
+        // Drop a half-collected sample; leave an active lt_bw ceiling alone.
+        if (0 == k->lt_use_bw && 0 != k->lt_is_sampling) {
+            KccResetLtBwSampling(k, k->last_ack_us);
         }
         if (kModeProbeBw == k->mode) {
             // Restart the phase clock from the last delivery time (kernel
             // tp->delivered_mstamp) and re-anchor pacing at 1.0x.
             k->cycle_mstamp_us = k->last_ack_us;
-            KccSetPacingRate(k, sk, (0 != k->max_bw) ? k->max_bw
-                                                     : static_cast<UInt64>(kBwUnit),
+            const UInt64 bw_now = k->KccBw();
+            KccSetPacingRate(k, sk, (0 != bw_now) ? bw_now
+                                                  : static_cast<UInt64>(kBwUnit),
                              256);
         }
     }
@@ -1354,6 +1555,7 @@ namespace {
         if (NULLPTR != k) {
             k->full_bw = 0;
             k->full_bw_cnt = 0;
+            KccResetLtBwSampling(k, k->last_ack_us);
         }
         return sk->snd_cwnd;
     }
@@ -1381,12 +1583,13 @@ namespace {
             // while Reno exits at 2 -> 5 (audit D07).
             k->prev_ca_state = 4;   // TCP_CA_Loss
             // Kernel also sets round_start = 1 and runs
-            // kcc_lt_bw_sampling(sk, {.losses = 1}); the port has no LT-BW
-            // sampler, so only the round boundary is mirrored: a loss starts a
-            // new delivered round, exactly like kcc_update_bw's round_start.
+            // kcc_lt_bw_sampling(sk, {.losses = 1}); mirror both: a loss
+            // starts a new delivered round and feeds the LT-BW state machine
+            // with a synthetic loss sample (no cumulative lost increment).
             k->next_rtt_delivered = 0;
             k->full_bw = 0;
             k->full_bw_cnt = 0;
+            KccLtBwSampling(k, sk, 1, true, false, k->last_ack_us);
         }
     }
 
@@ -1452,6 +1655,14 @@ namespace xtcp {
             snapshot.idle_anchor_pending = k->idle_anchor_pending;
             snapshot.bw_clock = k->bw_clock;
             snapshot.bw_clock_rtt = k->bw_clock_rtt;
+            snapshot.lt_bw = k->lt_bw;
+            snapshot.lt_is_sampling = k->lt_is_sampling;
+            snapshot.lt_rtt_cnt = k->lt_rtt_cnt;
+            snapshot.lt_use_bw = k->lt_use_bw;
+            snapshot.lt_last_delivered = k->lt_last_delivered;
+            snapshot.lt_last_stamp = k->lt_last_stamp;
+            snapshot.lt_last_lost = k->lt_last_lost;
+            snapshot.total_lost = k->total_lost;
             snapshot.rand_state = k->rand_state;
             snapshot.ca_state = sk->ca_state;
             snapshot.prev_ca_state = k->prev_ca_state;

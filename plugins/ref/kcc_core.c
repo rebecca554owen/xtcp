@@ -8,8 +8,10 @@
  *
  * Synced to c8bead4: per-round G2/G3 evidence, min_rtt lock/confirmation,
  * SRTT guard, PROBE_BW cycle phase, 1.25x full-bw detection and overflow-safe
- * pacing conversion. Only the portable subset is modelled (no LT-BW/KF/ECN/
- * TSO/ACK-aggregation/recovery).
+ * pacing conversion. Also includes the kernel v2.2/v2.3 idle re-anchor and
+ * bw_clock aging plus the full LT-BW policer sampler (lt_bw/lt_use_bw/
+ * lt_is_sampling/lt_rtt_cnt). Only the portable subset is modelled (no KF/
+ * ECN/TSO/ACK-aggregation/recovery).
  */
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -48,6 +50,21 @@
 #define KCC_EWMA_QDELAY_NUM 7
 #define KCC_EWMA_QDELAY_DEN 8
 #define KCC_MIN_SAMPLES 5
+#define KCC_LT_RTT_CNT_MAX 255
+#define KCC_LT_INTVL_MIN_RTTS 4
+#define KCC_LT_LOSS_THRESH 50
+#define KCC_LT_BW_RATIO_DEN 8
+#define KCC_LT_BW_RATIO_NUM 1
+#define KCC_LT_BW_RATIO ((BBR_UNIT * KCC_LT_BW_RATIO_NUM) / KCC_LT_BW_RATIO_DEN)
+#define KCC_LT_BW_DIFF 500
+#define KCC_LT_BW_MAX_RTTS 48
+#define KCC_LT_BW_EMA_DEN 2
+#define KCC_LT_BW_EMA_NUM 1
+#define KCC_LT_BW_ITHRESH 5000
+#define KCC_LT_INTVL_MAX_MULT 4
+#define KCC_QDELAY_CONG_BP 2500
+#define KCC_QDELAY_BP_BASE 10000
+#define KCC_QDELAY_FLOOR_US 500
 #define KCC_STALENESS_RNDS 128
 #define KCC_RTT_MIN_FLOOR_US 1
 #define KCC_RTT_SAMPLE_MAX_US 500000
@@ -164,6 +181,14 @@ struct kcc_core {
 	u32  idle_anchor_pending;
 	u32  bw_clock;
 	u32  bw_clock_rtt;
+	u32  lt_bw;
+	u32  lt_is_sampling;
+	u32  lt_rtt_cnt;
+	u32  lt_use_bw;
+	u32  lt_last_delivered;
+	u32  lt_last_stamp;
+	u32  lt_last_lost;
+	s64  total_lost;
 	u32  rand_state;
 
 	/* Inputs */
@@ -226,6 +251,14 @@ struct kcc_snapshot {
 	u32 idle_anchor_pending;
 	u32 bw_clock;
 	u32 bw_clock_rtt;
+	u32 lt_bw;
+	u32 lt_is_sampling;
+	u32 lt_rtt_cnt;
+	u32 lt_use_bw;
+	u32 lt_last_delivered;
+	u32 lt_last_stamp;
+	u32 lt_last_lost;
+	u64 total_lost;
 	u64 next_rtt_delivered;
 	u64 total_delivered;
 	u64 cycle_mstamp_us;
@@ -242,6 +275,9 @@ static u64 kcc_min_u64(u64 a, u64 b) { return a < b ? a : b; }
 
 /* Linux bbr_update_ack_aggregation / bbr_ack_aggregation_cwnd in the packet
  * domain; mirrors the C++ port's UpdateAckAggregation/AckAggregationCwnd. */
+static s64 kcc_bw_max(const struct kcc_core *k);
+static u64 kcc_bw(const struct kcc_core *k);
+
 static void kcc_update_ack_aggregation(struct kcc_core *k, u64 acked, u64 now_us,
 				       int round_start) {
 	u64 epoch_us;
@@ -258,10 +294,12 @@ static void kcc_update_ack_aggregation(struct kcc_core *k, u64 acked, u64 now_us
 		}
 	}
 	epoch_us = (now_us > k->ack_epoch_mstamp_us) ? now_us - k->ack_epoch_mstamp_us : 0;
-	if (k->max_bw != 0 && epoch_us != 0) {
-		u64 bw = (u64)k->max_bw;
-		expected_acked = (epoch_us > (~(u64)0) / bw)
-			? ((~(u64)0) >> 24) : ((bw * epoch_us) >> 24);
+	{
+		u64 bw = kcc_bw(k);
+		if (bw != 0 && epoch_us != 0) {
+			expected_acked = (epoch_us > (~(u64)0) / bw)
+				? ((~(u64)0) >> 24) : ((bw * epoch_us) >> 24);
+		}
 	}
 	if (k->ack_epoch_acked <= expected_acked ||
 	    k->ack_epoch_acked + acked >= (1u << 20)) {
@@ -281,7 +319,7 @@ static u64 kcc_ack_aggregation_cwnd(const struct kcc_core *k) {
 	u64 max_aggr;
 	u64 extra;
 	if (!k->full_bw_reached) return 0;
-	max_aggr = ((u64)k->max_bw * 100000ull) >> 24;
+	max_aggr = (kcc_bw(k) * 100000ull) >> 24;
 	extra = k->extra_acked[0] > k->extra_acked[1] ? k->extra_acked[0] : k->extra_acked[1];
 	extra = (256ull * extra) >> 8;
 	return extra < max_aggr ? extra : max_aggr;
@@ -334,6 +372,25 @@ static u64 kcc_haircut_scale(u64 rate) {
 
 /* Packet-domain BDP (kernel kcc_bdp): ceil(bw * min_rtt * gain), where bw is
  * segments/usec << BW_SCALE. The result is PACKETS, like the kernel's u32. */
+/* Kernel kcc_rate_bytes_per_sec: BW_UNIT -> bytes/sec with gain + 1% haircut. */
+static u64 kcc_rate_bytes_per_sec(u64 rate, u32 mss, u32 gain) {
+	u64 usec = 1000000ull;
+	u64 hi, lo;
+	rate *= mss;
+	rate = kcc_mul_shr8(rate, gain);
+	rate -= rate / 100;
+	hi = rate >> 24;
+	lo = rate & (((u64)1 << 24) - 1);
+	if (hi > (~(u64)0) / usec) return ~(u64)0;
+	return hi * usec + ((lo * usec) >> 24);
+}
+
+/* Kernel kcc_cong_thresh: max(min_rtt * 2500bp, 500us). */
+static u32 kcc_cong_thresh(const struct kcc_core *k) {
+	u64 scaled = ((u64)k->min_rtt_us * KCC_QDELAY_CONG_BP) / KCC_QDELAY_BP_BASE;
+	return (u32)(scaled > KCC_QDELAY_FLOOR_US ? scaled : KCC_QDELAY_FLOOR_US);
+}
+
 static u64 kcc_bdp_packets(u64 bw, u32 min_rtt_us, u32 gain) {
 	u64 product;
 	if (0 == bw || 0 == min_rtt_us) return 0;
@@ -410,6 +467,9 @@ static s64 kcc_bw_max(const struct kcc_core *k) {
 		}
 	}
 	return result;
+}
+static u64 kcc_bw(const struct kcc_core *k) {
+	return k->lt_use_bw ? (u64)k->lt_bw : (u64)kcc_bw_max(k);
 }
 
 static void kcc_geodesic_update(struct kcc_core *k, s64 rtt_us, int round_start) {
@@ -748,9 +808,9 @@ static int kcc_is_next_cycle_phase(const struct kcc_core *k, s64 now_us,
 	u64 elapsed = now_us > (s64)k->cycle_mstamp_us
 		? (u64)(now_us - (s64)k->cycle_mstamp_us) : 0;
 	int is_full_length = elapsed > k->min_rtt_us;
-	u32 gain = kcc_get_cycle_pacing_gain(k);
+	u32 gain = k->lt_use_bw ? BBR_UNIT : kcc_get_cycle_pacing_gain(k);
 	u64 inflight = kcc_packets_in_net_at_edt(flight_bytes, gain, k->mss,
-					     (u64)k->max_bw, edt_us, kcc_tso_segs_goal(k));
+					     kcc_bw(k), edt_us, kcc_tso_segs_goal(k));
 	u64 target;
 
 	if (gain == BBR_UNIT) {
@@ -779,6 +839,107 @@ static void kcc_reset_probe_bw_mode(struct kcc_core *k, s64 now_us) {
 	k->cycle_idx = (KCC_PROBE_BW_CYCLE_LEN - 1) - r;
 	k->cycle_idx = (k->cycle_idx + 1) % KCC_PROBE_BW_CYCLE_LEN;
 	k->cycle_mstamp_us = (u64)now_us;
+}
+
+/* Kernel kcc_reset_lt_bw_sampling_interval. */
+static void kcc_reset_lt_bw_sampling_interval(struct kcc_core *k, s64 now_us) {
+	k->lt_last_stamp = (u32)(now_us / 1000);
+	k->lt_last_delivered = (u32)k->total_delivered;
+	k->lt_last_lost = (u32)k->total_lost;
+	k->lt_rtt_cnt = 0;
+}
+
+static void kcc_reset_lt_bw_sampling(struct kcc_core *k, s64 now_us) {
+	k->lt_bw = 0;
+	k->lt_use_bw = 0;
+	k->lt_is_sampling = 0;
+	kcc_reset_lt_bw_sampling_interval(k, now_us);
+}
+
+static void kcc_lt_bw_interval_done(struct kcc_core *k, s64 now_us, u64 bw) {
+	if (k->lt_bw) {
+		u64 diff = (bw > k->lt_bw) ? bw - k->lt_bw : (u64)k->lt_bw - bw;
+		if ((diff * BBR_UNIT <= (u64)KCC_LT_BW_RATIO * k->lt_bw) ||
+		    kcc_rate_bytes_per_sec(diff, k->mss ? k->mss : 1460u, BBR_UNIT) <= KCC_LT_BW_DIFF) {
+			u32 en = KCC_LT_BW_EMA_NUM;
+			u32 ed = KCC_LT_BW_EMA_DEN;
+			u64 ema;
+			if (k->qdelay_avg > kcc_cong_thresh(k)) {
+				kcc_reset_lt_bw_sampling(k, now_us);
+				return;
+			}
+			if (k->srtt_us > k->min_rtt_us + KCC_LT_BW_ITHRESH) {
+				kcc_reset_lt_bw_sampling(k, now_us);
+				return;
+			}
+			ema = (bw * en + (u64)k->lt_bw * (ed - en)) / ed;
+			k->lt_bw = (u32)(ema > 0xFFFFFFFFull ? 0xFFFFFFFFu : ema);
+			if (k->lt_bw < 1u) k->lt_bw = 1u;
+			k->lt_use_bw = 1;
+			k->pacing_gain = BBR_UNIT;
+			k->lt_rtt_cnt = 0;
+			return;
+		}
+	}
+	k->lt_bw = (u32)(bw > 0xFFFFFFFFull ? 0xFFFFFFFFu : bw);
+	kcc_reset_lt_bw_sampling_interval(k, now_us);
+}
+
+static void kcc_lt_bw_sampling(struct kcc_core *k, s64 now_us,
+			       s64 losses, int round_start, int is_app_limited) {
+	u32 lost, delivered;
+	u64 t_us, bw;
+
+	if (k->lt_use_bw) {
+		if (k->mode == KCC_MODE_PROBE_BW && round_start) {
+			u32 cnt = k->lt_rtt_cnt + 1;
+			if (cnt >= KCC_LT_RTT_CNT_MAX) cnt = KCC_LT_RTT_CNT_MAX;
+			k->lt_rtt_cnt = cnt;
+			if (cnt >= KCC_LT_BW_MAX_RTTS) {
+				kcc_reset_lt_bw_sampling(k, now_us);
+				kcc_reset_probe_bw_mode(k, now_us);
+			}
+		}
+		return;
+	}
+
+	if (k->sample_cnt < KCC_MIN_SAMPLES) return;
+
+	if (!k->lt_is_sampling) {
+		if (losses <= 0) return;
+		kcc_reset_lt_bw_sampling_interval(k, now_us);
+		k->lt_is_sampling = 1;
+	}
+
+	if (is_app_limited) {
+		kcc_reset_lt_bw_sampling(k, now_us);
+		return;
+	}
+
+	if (round_start) {
+		u32 cnt = k->lt_rtt_cnt + 1;
+		if (cnt >= KCC_LT_RTT_CNT_MAX) cnt = KCC_LT_RTT_CNT_MAX;
+		k->lt_rtt_cnt = cnt;
+	}
+	if (k->lt_rtt_cnt < KCC_LT_INTVL_MIN_RTTS) return;
+	if (k->lt_rtt_cnt > KCC_LT_INTVL_MAX_MULT * KCC_LT_INTVL_MIN_RTTS) {
+		kcc_reset_lt_bw_sampling(k, now_us);
+		return;
+	}
+	if (losses <= 0) return;
+
+	lost = (u32)k->total_lost - k->lt_last_lost;
+	delivered = (u32)k->total_delivered - k->lt_last_delivered;
+	if (!delivered || ((u64)lost << BBR_SCALE) < (u64)KCC_LT_LOSS_THRESH * delivered)
+		return;
+
+	{
+		u32 t_ms = (u32)(now_us / 1000) - k->lt_last_stamp;
+		if ((s32)t_ms < 1) return;
+		t_us = (u64)t_ms * 1000ull;
+	}
+	bw = ((u64)delivered << BW_SCALE) / t_us;
+	kcc_lt_bw_interval_done(k, now_us, bw);
 }
 
 static void kcc_update_cycle_phase(struct kcc_core *k, s64 now_us,
@@ -848,11 +1009,13 @@ static void kcc_update_model(struct kcc_core *k, const struct kcc_ack_input *in)
 		k->round_rtt_min = MIN_RTT_UNINIT;
 	}
 
+	if (losses > 0) k->total_lost += losses;
 	if (delivered > 0 && interval_us > 0) {
 		bw = (delivered << BW_SCALE) / interval_us;
 		/* Kernel clamps to U32_MAX (a plain cast would wrap). */
 		if ((u64)bw > (u64)KCC_BW_SEG_MAX) bw = (s64)KCC_BW_SEG_MAX;
 	}
+	kcc_lt_bw_sampling(k, now_us, losses, round_start, in->is_app_limited);
 	{
 		const u64 prev_max = (u64)kcc_bw_max(k);
 		const int bw_sample_accepted = !in->is_app_limited ||
@@ -898,7 +1061,7 @@ static void kcc_update_model(struct kcc_core *k, const struct kcc_ack_input *in)
 	}
 	if (k->mode == KCC_MODE_DRAIN) {
 		u64 inflight = kcc_packets_in_net_at_edt((u64)flight_bytes, k->pacing_gain,
-						k->mss, (u64)k->max_bw, in->edt_us, kcc_tso_segs_goal(k));
+						k->mss, kcc_bw(k), in->edt_us, kcc_tso_segs_goal(k));
 		/* Kernel comparison target is kcc_inflight (BDP + budget). */
 		u64 bdp = kcc_quantization_budget(
 			kcc_bdp_packets((u64)k->max_bw, k->min_rtt_us, BBR_UNIT),
@@ -932,7 +1095,7 @@ static void kcc_update_model(struct kcc_core *k, const struct kcc_ack_input *in)
 		k->cwnd_gain = KCC_HIGH_GAIN;
 		break;
 	case KCC_MODE_PROBE_BW:
-		k->pacing_gain = kcc_get_cycle_pacing_gain(k);
+		k->pacing_gain = k->lt_use_bw ? BBR_UNIT : kcc_get_cycle_pacing_gain(k);
 		k->cwnd_gain = KCC_CWND_GAIN;
 		break;
 	default:
@@ -1064,6 +1227,14 @@ void kcc_core_init(struct kcc_core *k) {
 	k->idle_anchor_pending = 0;
 	k->bw_clock = 0;
 	k->bw_clock_rtt = k->rtt_cnt;
+	k->lt_bw = 0;
+	k->lt_is_sampling = 0;
+	k->lt_rtt_cnt = 0;
+	k->lt_use_bw = 0;
+	k->lt_last_delivered = 0;
+	k->lt_last_stamp = 0;
+	k->lt_last_lost = 0;
+	k->total_lost = 0;
 	k->drain_enter_stamp_us = 0;
 	k->next_rtt_delivered = 0;
 	k->snd_ssthresh = 0x7FFFFFFFu;
@@ -1112,9 +1283,9 @@ void kcc_core_on_ack(struct kcc_core *k, s64 now_us, s64 delivered_bytes,
 
 	kcc_update_model(k, &in);
 
-	kcc_set_pacing_rate(k, k->max_bw > 0 ? (u64)k->max_bw : (u64)provisional_bw,
+	kcc_set_pacing_rate(k, kcc_bw(k) > 0 ? kcc_bw(k) : (u64)provisional_bw,
 			    (s32)k->pacing_gain);
-	kcc_set_cwnd(k, (u64)k->max_bw, (s32)k->cwnd_gain, acked,
+	kcc_set_cwnd(k, kcc_bw(k), (s32)k->cwnd_gain, acked,
 		     delivered_total, losses);
 }
 
@@ -1161,23 +1332,26 @@ void kcc_core_on_ack_pkts(struct kcc_core *k, s64 now_us, s64 delivered_pkts,
 
 	kcc_update_model(k, &in);
 
-	kcc_set_pacing_rate(k, k->max_bw > 0 ? (u64)k->max_bw : (u64)provisional_bw,
+	kcc_set_pacing_rate(k, kcc_bw(k) > 0 ? kcc_bw(k) : (u64)provisional_bw,
 			    (s32)k->pacing_gain);
-	kcc_set_cwnd(k, (u64)k->max_bw, (s32)k->cwnd_gain, acked,
+	kcc_set_cwnd(k, kcc_bw(k), (s32)k->cwnd_gain, acked,
 		     delivered_total_pkts, losses);
 }
 
 /* Kernel kcc_cwnd_event (portable subset: CA_EVENT_TX_START only). */
 void kcc_core_cwnd_event(struct kcc_core *k, int event, int app_limited) {
 	if (!k || event != 5 || !app_limited) return;
-	if (!k->idle_anchor_pending &&
+	if (!k->lt_use_bw && !k->idle_anchor_pending &&
 	    (u32)(k->rtt_cnt - k->idle_anchor_rtt) >= KCC_BW_RT_CYCLE_LEN) {
 		k->idle_anchor_pending = 1;
 	}
+	if (!k->lt_use_bw && k->lt_is_sampling) {
+		kcc_reset_lt_bw_sampling(k, (s64)k->last_ack_us);
+	}
 	if (k->mode == KCC_MODE_PROBE_BW) {
+		u64 bw_now = kcc_bw(k);
 		k->cycle_mstamp_us = k->last_ack_us;
-		kcc_set_pacing_rate(k, k->max_bw > 0 ? (u64)k->max_bw : (u64)BW_UNIT,
-				    BBR_UNIT);
+		kcc_set_pacing_rate(k, bw_now > 0 ? bw_now : (u64)BW_UNIT, BBR_UNIT);
 	}
 }
 
@@ -1213,6 +1387,14 @@ void kcc_core_get_snapshot(const struct kcc_core *k, struct kcc_snapshot *out) {
 	out->idle_anchor_pending = k->idle_anchor_pending;
 	out->bw_clock = k->bw_clock;
 	out->bw_clock_rtt = k->bw_clock_rtt;
+	out->lt_bw = k->lt_bw;
+	out->lt_is_sampling = k->lt_is_sampling;
+	out->lt_rtt_cnt = k->lt_rtt_cnt;
+	out->lt_use_bw = k->lt_use_bw;
+	out->lt_last_delivered = k->lt_last_delivered;
+	out->lt_last_stamp = k->lt_last_stamp;
+	out->lt_last_lost = k->lt_last_lost;
+	out->total_lost = (u64)k->total_lost;
 	out->next_rtt_delivered = (u64)k->next_rtt_delivered;
 	out->total_delivered = (u64)k->total_delivered;
 	out->cycle_mstamp_us = k->cycle_mstamp_us;

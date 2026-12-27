@@ -233,6 +233,14 @@ namespace {
         CHECK(p.idle_anchor_pending == r.idle_anchor_pending);
         CHECK(p.bw_clock == r.bw_clock);
         CHECK(p.bw_clock_rtt == r.bw_clock_rtt);
+        CHECK(p.lt_bw == r.lt_bw);
+        CHECK(p.lt_is_sampling == r.lt_is_sampling);
+        CHECK(p.lt_rtt_cnt == r.lt_rtt_cnt);
+        CHECK(p.lt_use_bw == r.lt_use_bw);
+        CHECK(p.lt_last_delivered == r.lt_last_delivered);
+        CHECK(p.lt_last_stamp == r.lt_last_stamp);
+        CHECK(p.lt_last_lost == r.lt_last_lost);
+        CHECK(p.total_lost == r.total_lost);
         CHECK(p.next_rtt_delivered == r.next_rtt_delivered);
         CHECK(p.total_delivered == r.total_delivered);
         CHECK(p.cycle_mstamp_us == r.cycle_mstamp_us);
@@ -1157,6 +1165,100 @@ namespace {
         const KccSnapshot low = d.Snap();
         CHECK(low.max_bw < peak);
         CheckFullSnapshot(d);
+    }
+
+    void TestKccLtBwSampling() {
+        xtcp::cc::KccTestSetRandomSeed(2);
+        Driver d(20000);
+        const KccSnapshot probe = ForceProbe(d, 20000);
+        CHECK(1 == probe.mode);
+        CHECK(probe.sample_cnt >= 5);
+        CHECK(0 == probe.lt_is_sampling);
+        CHECK(0 == probe.lt_use_bw);
+        CHECK(0 == probe.lt_bw);
+
+        const UInt32 small = 4 * kMss;   // 4 packets delivered per round
+        // First loss starts LT-BW sampling (interval snapshot taken here).
+        d.Round(20000, small, kMss);
+        KccSnapshot s = d.Snap();
+        CHECK(1 == s.lt_is_sampling);
+        CHECK(0 == s.lt_use_bw);
+        CHECK(1 == s.lt_rtt_cnt);
+        CheckFullSnapshot(d);
+
+        // Three more lossy rounds: lt_rtt_cnt reaches 4, the loss ratio
+        // (3 lost / 12 delivered = 25%) passes the 20% threshold and the
+        // first interval completes -> lt_bw seeded, not yet in use.
+        for (UInt32 i = 0; i < 3; ++i) {
+            d.Round(20000, small, kMss);
+        }
+        s = d.Snap();
+        CHECK(0 < s.lt_bw);
+        CHECK(0 == s.lt_use_bw);
+        CHECK(0 == s.lt_rtt_cnt);
+        CheckFullSnapshot(d);
+
+        // Four more lossy rounds produce a consistent second interval ->
+        // lt_use_bw flips on, pacing gain is forced to 1.0x and pacing uses
+        // lt_bw (KccBw) rather than max_bw.
+        for (UInt32 i = 0; i < 4; ++i) {
+            d.Round(20000, small, kMss);
+        }
+        s = d.Snap();
+        CHECK(1 == s.lt_use_bw);
+        CHECK(0 < s.lt_bw);
+        CHECK(256u == s.pacing_gain);
+        CHECK(ExpectedPacing(static_cast<UInt64>(s.lt_bw) * kMss) == d.sk.pacing_rate);
+        CheckFullSnapshot(d);
+
+        // 48 PROBE_BW round trips with lt_use_bw active reset sampling and
+        // re-enter PROBE_BW at a random phase.
+        for (UInt32 i = 0; i < 48; ++i) {
+            d.Round(20000, small, 0);
+        }
+        s = d.Snap();
+        CHECK(0 == s.lt_use_bw);
+        CHECK(0 == s.lt_bw);
+        CHECK(0 == s.lt_is_sampling);
+        CHECK(0 == s.lt_rtt_cnt);
+        CHECK(1 == s.mode);
+        CheckFullSnapshot(d);
+    }
+
+    void TestKccLtBwIdleReset() {
+        xtcp::cc::KccTestSetRandomSeed(2);
+        Driver d(20000);
+        const KccSnapshot probe = ForceProbe(d, 20000);
+        CHECK(probe.sample_cnt >= 5);
+
+        // One loss starts sampling; TX_START + app_limited must drop the
+        // half-collected interval (idle reset) and arm the idle re-anchor.
+        d.Round(20000, 4 * kMss, kMss);
+        CHECK(1 == d.Snap().lt_is_sampling);
+        d.sk.app_limited = 1;
+        d.ops->cwnd_event(&d.sk, xtcp::cc::kCaEventTxStart);
+        kcc_core_cwnd_event(&d.ref, 5, 1);
+        KccSnapshot s = d.Snap();
+        CHECK(0 == s.lt_is_sampling);
+        CHECK(0 == s.lt_bw);
+        CHECK(0 == s.lt_use_bw);
+        CHECK(1 == s.idle_anchor_pending);
+        CheckFullSnapshot(d);
+    }
+
+    void TestKccLtBwSetStateLoss() {
+        xtcp::cc::KccTestSetRandomSeed(2);
+        Driver d(20000);
+        const KccSnapshot probe = ForceProbe(d, 20000);
+        CHECK(probe.sample_cnt >= 5);
+        CHECK(0 == probe.lt_is_sampling);
+        // Kernel kcc_set_state(TCP_CA_Loss) feeds a synthetic loss sample
+        // (losses=1, round_start=1) into the LT-BW state machine.
+        d.ops->set_state(&d.sk, 4);
+        const KccSnapshot s = d.Snap();
+        CHECK(1 == s.lt_is_sampling);
+        CHECK(1 == s.lt_rtt_cnt);
+        CHECK(0 == s.lt_use_bw);
     }
 
     void TestKccCwndStartup() {
@@ -4942,6 +5044,9 @@ int main() {
     TestKccSeedUnpredictable();
     TestKccIdleRestart();
     TestKccIdleReanchorAndBwClock();
+    TestKccLtBwSampling();
+    TestKccLtBwIdleReset();
+    TestKccLtBwSetStateLoss();
     TestKccCwndStartup();
     TestKccCwndLossAndCap();
     TestKccSsthreshPassthroughAndUndo();
